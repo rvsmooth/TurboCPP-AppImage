@@ -1,0 +1,223 @@
+name: Build and Publish AppImage
+
+on:
+  schedule:
+    # Check upstream daily at 06:00 UTC
+    - cron: "0 6 * * *"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Upstream vineetchoudhary/TurboCPP release tag (leave empty for latest)"
+        required: false
+        type: string
+      force:
+        description: "Rebuild and overwrite release assets even if the tag already exists"
+        required: false
+        default: false
+        type: boolean
+  push:
+    branches:
+      - main
+      - master
+    paths:
+      - "build-appimage.sh"
+      - ".github/workflows/build-appimage.yml"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-appimage
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: vineetchoudhary/TurboCPP
+  DEB_ASSET_NAME: TurboCPP-Linux-x64.deb
+  CHECKSUMS_ASSET_NAME: SHA256SUMS-linux.txt
+
+jobs:
+  build-and-publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check upstream release
+        id: upstream
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
+          FORCE_REBUILD: ${{ inputs.force || false }}
+        run: |
+          set -euo pipefail
+
+          if [[ -n "$INPUT_TAG" ]]; then
+            API_URL="https://api.github.com/repos/${UPSTREAM_REPO}/releases/tags/${INPUT_TAG}"
+            IS_LATEST="false"
+          else
+            API_URL="https://api.github.com/repos/${UPSTREAM_REPO}/releases/latest"
+            IS_LATEST="true"
+          fi
+
+          RELEASE_JSON="$(mktemp)"
+          curl -fsSL \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            -o "$RELEASE_JSON" \
+            "$API_URL"
+
+          TAG="$(jq -r '.tag_name // empty' "$RELEASE_JSON")"
+          RELEASE_NAME="$(jq -r '.name // empty' "$RELEASE_JSON")"
+          RELEASE_URL="$(jq -r '.html_url // empty' "$RELEASE_JSON")"
+          DEB_URL="$(jq -r --arg name "$DEB_ASSET_NAME" '.assets[] | select(.name == $name) | .browser_download_url' "$RELEASE_JSON" | head -n 1)"
+          CHECKSUMS_URL="$(jq -r --arg name "$CHECKSUMS_ASSET_NAME" '.assets[] | select(.name == $name) | .browser_download_url' "$RELEASE_JSON" | head -n 1)"
+
+          if [[ -z "$TAG" || -z "$DEB_URL" ]]; then
+            echo "::error::Could not find tag or ${DEB_ASSET_NAME} in ${API_URL}"
+            exit 1
+          fi
+
+          EXISTS="false"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            EXISTS="true"
+          fi
+
+          SHOULD_BUILD="true"
+          if [[ "$EXISTS" == "true" && "$FORCE_REBUILD" != "true" ]]; then
+            echo "Release ${TAG} already exists; skipping build."
+            SHOULD_BUILD="false"
+          fi
+
+          {
+            echo "tag=${TAG}"
+            echo "release_name=${RELEASE_NAME:-TurboCPP ${TAG}}"
+            echo "release_url=${RELEASE_URL}"
+            echo "deb_url=${DEB_URL}"
+            echo "checksums_url=${CHECKSUMS_URL}"
+            echo "is_latest=${IS_LATEST}"
+            echo "exists=${EXISTS}"
+            echo "should_build=${SHOULD_BUILD}"
+          } >> "$GITHUB_OUTPUT"
+
+          rm -f "$RELEASE_JSON"
+
+      - name: Download and verify upstream .deb
+        if: steps.upstream.outputs.should_build == 'true'
+        env:
+          DEB_URL: ${{ steps.upstream.outputs.deb_url }}
+          CHECKSUMS_URL: ${{ steps.upstream.outputs.checksums_url }}
+        run: |
+          set -euo pipefail
+          mkdir -p build
+          curl -fSL --retry 3 -o "build/${DEB_ASSET_NAME}" "$DEB_URL"
+
+          if [[ -n "$CHECKSUMS_URL" ]]; then
+            curl -fSL --retry 3 -o "build/${CHECKSUMS_ASSET_NAME}" "$CHECKSUMS_URL"
+            if grep -q "${DEB_ASSET_NAME}" "build/${CHECKSUMS_ASSET_NAME}"; then
+              (cd build && grep "${DEB_ASSET_NAME}" "${CHECKSUMS_ASSET_NAME}" | sha256sum -c -)
+            else
+              echo "::warning::${DEB_ASSET_NAME} not listed in ${CHECKSUMS_ASSET_NAME}; skipping checksum verification."
+            fi
+          else
+            echo "::warning::No ${CHECKSUMS_ASSET_NAME} found upstream; skipping checksum verification."
+          fi
+
+      - name: Build AppImage
+        id: build
+        if: steps.upstream.outputs.should_build == 'true'
+        run: |
+          set -euo pipefail
+          chmod +x ./build-appimage.sh
+
+          mkdir -p dist
+          # Extract Version/Architecture from .deb to build a deterministic filename
+          WORKDIR="$(mktemp -d)"
+          trap 'rm -rf "$WORKDIR"' EXIT
+          ar -x --output="$WORKDIR" "build/${DEB_ASSET_NAME}"
+          CONTROL_TAR="$(find "$WORKDIR" -maxdepth 1 -name 'control.tar.*' | head -n 1)"
+          tar -xf "$CONTROL_TAR" -C "$WORKDIR"
+          DEB_VERSION="$(awk -F': *' '/^Version:/ {print $2; exit}' "$WORKDIR/control" | tr -d '\r')"
+          DEB_ARCH="$(awk -F': *' '/^Architecture:/ {print $2; exit}' "$WORKDIR/control" | tr -d '\r')"
+          case "$DEB_ARCH" in
+            amd64) APP_ARCH="x86_64" ;;
+            arm64) APP_ARCH="aarch64" ;;
+            *) APP_ARCH="$DEB_ARCH" ;;
+          esac
+
+          APPIMAGE_NAME="TurboCPP-${DEB_VERSION}-${APP_ARCH}.AppImage"
+          ./build-appimage.sh "build/${DEB_ASSET_NAME}" "dist/${APPIMAGE_NAME}"
+
+          (cd dist && sha256sum "${APPIMAGE_NAME}" > SHA256SUMS-appimage.txt)
+
+          echo "appimage_name=${APPIMAGE_NAME}" >> "$GITHUB_OUTPUT"
+          echo "deb_version=${DEB_VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Smoke-test AppImage
+        if: steps.upstream.outputs.should_build == 'true'
+        env:
+          APPIMAGE_NAME: ${{ steps.build.outputs.appimage_name }}
+        run: |
+          set -euo pipefail
+          TESTDIR="$(mktemp -d)"
+          trap 'rm -rf "$TESTDIR"' EXIT
+          (cd "$TESTDIR" && "${GITHUB_WORKSPACE}/dist/${APPIMAGE_NAME}" --appimage-extract >/dev/null)
+          test -x "$TESTDIR/squashfs-root/AppRun"
+          test -f "$TESTDIR/squashfs-root/co.developerinsider.turbocpp.desktop"
+          test -L "$TESTDIR/squashfs-root/.DirIcon"
+          test -x "$TESTDIR/squashfs-root/opt/turbocpp/turbocpp"
+          "$TESTDIR/squashfs-root/opt/turbocpp/runtime/dosbox/dosbox" --version
+
+      - name: Publish GitHub Release
+        if: steps.upstream.outputs.should_build == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.upstream.outputs.tag }}
+          RELEASE_NAME: ${{ steps.upstream.outputs.release_name }}
+          RELEASE_URL: ${{ steps.upstream.outputs.release_url }}
+          IS_LATEST: ${{ steps.upstream.outputs.is_latest }}
+          EXISTS: ${{ steps.upstream.outputs.exists }}
+          APPIMAGE_NAME: ${{ steps.build.outputs.appimage_name }}
+          DEB_VERSION: ${{ steps.build.outputs.deb_version }}
+        run: |
+          set -euo pipefail
+
+          NOTES_FILE="$(mktemp)"
+          cat > "$NOTES_FILE" <<EOF
+          AppImage repackaged from upstream [${UPSTREAM_REPO} ${TAG}](${RELEASE_URL}) (\`${DEB_ASSET_NAME}\`, package version \`${DEB_VERSION}\`).
+
+          ## Assets
+          - \`${APPIMAGE_NAME}\`
+          - \`SHA256SUMS-appimage.txt\`
+
+          ## Run
+          \`\`\`bash
+          chmod +x ${APPIMAGE_NAME}
+          ./${APPIMAGE_NAME}
+          \`\`\`
+          EOF
+
+          if [[ "$EXISTS" == "true" ]]; then
+            gh release upload "$TAG" \
+              "dist/${APPIMAGE_NAME}" \
+              "dist/SHA256SUMS-appimage.txt" \
+              --clobber
+            gh release edit "$TAG" \
+              --title "$RELEASE_NAME" \
+              --notes-file "$NOTES_FILE"
+          else
+            LATEST_FLAG="--latest=false"
+            if [[ "$IS_LATEST" == "true" ]]; then
+              LATEST_FLAG="--latest=true"
+            fi
+
+            gh release create "$TAG" \
+              "dist/${APPIMAGE_NAME}" \
+              "dist/SHA256SUMS-appimage.txt" \
+              --target "$GITHUB_SHA" \
+              --title "$RELEASE_NAME" \
+              --notes-file "$NOTES_FILE" \
+              "$LATEST_FLAG"
+          fi
+
+          rm -f "$NOTES_FILE"

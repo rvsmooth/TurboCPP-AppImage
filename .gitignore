@@ -1,0 +1,4 @@
+*.deb
+*.AppImage
+build/
+dist/
